@@ -30,8 +30,22 @@ from services.waiting_room import waiting_room
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("blinkut")
 
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    # Sync endpoints run in Starlette's threadpool (default 40). A flash
+    # spike needs more concurrent reservers than that; the DB pool (50+50)
+    # and waiting room bound the real work.
+    import anyio
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 200
+    yield
+
+
 app = FastAPI(title="Blinkut Flash Sale", version="0.1.0",
-              description="Zero-oversell flash-sale inventory backend")
+              description="Zero-oversell flash-sale inventory backend",
+              lifespan=_lifespan)
 
 # --- RED metrics (Rate, Errors, Duration) ---------------------------------
 metrics = {"requests": 0, "errors": 0, "latency_ms_total": 0.0,
@@ -89,13 +103,24 @@ def check_auth(authorization):
     return row["id"]
 
 
+import threading as _threading
+_sync_lock = _threading.Lock()
+
+
 def _sync_read_model(store_id=None):
-    """Publish pending outbox events (Redis Streams if configured) and
-    refresh the catalog read model; invalidate cache for the store."""
-    try:
-        process_outbox_once(engine)
-    except Exception:
-        pass  # outbox is durable; worker will catch up
+    """Publish pending outbox events and refresh the catalog read model.
+
+    Single-flight: under a spike, hundreds of reservers calling this at
+    once would duplicate the same drain and serialise on the DB writer.
+    One thread drains; the rest skip (the worker + next request catch
+    any remainder — the outbox is durable, nothing is lost)."""
+    if _sync_lock.acquire(blocking=False):
+        try:
+            process_outbox_once(engine)
+        except Exception:
+            pass  # outbox is durable; worker will catch up
+        finally:
+            _sync_lock.release()
     if store_id:
         catalog.invalidate(store_id)
 
@@ -138,6 +163,7 @@ def get_metrics():
 @app.get("/api/stores/{store_id}/products")
 def list_products(store_id: str, authorization: str | None = Header(None)):
     check_auth(authorization)
+    _sync_read_model(store_id)  # read-your-writes for the catalog
     return {"store_id": store_id,
             "products": catalog.list_products(engine, store_id)}
 
@@ -163,7 +189,7 @@ def reserve(body: ReserveBody, authorization: str | None = Header(None),
         raise HTTPException(409, "sold out")
     except NotFound as e:
         raise HTTPException(404, str(e))
-    _sync_read_model(body.store_id)
+    catalog.invalidate(body.store_id)
     return result
 
 
@@ -198,7 +224,6 @@ def checkout(body: CheckoutBody, authorization: str | None = Header(None),
         raise HTTPException(404, str(e))
     except ValueError as e:
         raise HTTPException(409, str(e))
-    _sync_read_model()
     return {"id": order["id"], "order_id": order["id"],
             "reservation_id": order["reservation_id"],
             "status": order["status"]}
@@ -246,7 +271,6 @@ async def payment_webhook(request: Request):
             engine, event_id, order_id, succeeded)
     except NotFound as e:
         raise HTTPException(404, str(e))
-    _sync_read_model()
     return {"id": order["id"], "status": order["status"],
             "duplicate": duplicate}
 

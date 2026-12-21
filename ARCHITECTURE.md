@@ -31,7 +31,12 @@ and must degrade gracefully under a ~100x spike instead of falling over.
 4. **Event backbone** — transactional outbox table + Redis Streams
    (fallback: log/apply locally when no broker, so dev needs no Redis).
 5. **Worker** (`services/worker`) — publishes outbox, updates read model,
-   expires reservations. Idempotent via `processed_events`.
+   expires reservations. Idempotent via `processed_events`, backpressure
+   via adaptive batch/sleep + failure backoff.
+6. **Waiting room** (`services/waiting_room.py`) — FIFO admission control
+   for hot products; **ops** (`app/ops.py`, `/dashboard`, `/api/ops/ask`)
+   answers from real DB state; **bonus** (`app/bonus.py`) nearest-store
+   haversine + restock velocity.
 
 Stack: Python/FastAPI, Postgres in production, SQLite locally (same
 SQLAlchemy schema), Docker Compose (api + worker + postgres + redis).
@@ -59,12 +64,24 @@ SQLAlchemy schema), Docker Compose (api + worker + postgres + redis).
   at this scale. Trade-off: weaker partitioning/retention than Kafka;
   ordering is per aggregate (`store:product`) via outbox sequence.
 - **Spike protection:** per-client sliding-window rate limit → 429 +
-  `Retry-After` (shed load, don't fall over); short-TTL catalog cache
-  with explicit invalidation. Waiting room for flash products: pending.
+  `Retry-After`; FIFO **waiting room** per flash product once demand
+  crosses a threshold (admission tokens with TTL, concurrency +
+  admissions/sec caps, queue position in the 429); worker backpressure
+  (adaptive batch/sleep, exponential failure backoff); short-TTL catalog
+  cache with explicit invalidation on stock change. Waiting-room state
+  is in-memory for the single-instance deployment; multi-instance moves
+  the queue to a Redis sorted set, same contract.
+- **Failure handling / DLQ:** each outbox event processes in its own
+  transaction. Broker down → events wait in the durable outbox and drain
+  on recovery. Poison consumer → attempts counted, event parked in the
+  dead-letter table (`published=2`) after 3 tries so the log keeps
+  flowing; `POST /api/ops/dlq/replay` re-queues after a fix. Chaos-tested.
 - **What breaks first at 10x:** the single inventory row per hot product
-  (row-lock contention) and Postgres connections. Next steps: partition
-  stock into shards per product, queue reservations, read replicas for
-  catalog. To be measured with the k6 load test.
+  (row-lock contention) and DB connections. Measured locally (SQLite,
+  shared box): 200 VUs/stock 100 → 67 rps, p95 2.7s, zero oversell;
+  sequential reserve ≈9ms. Next steps: Postgres (row locks only),
+  partition stock into shards per product, waiting-room admission
+  already bounds writers, read replicas for catalog.
 
 ## Data model
 
@@ -78,6 +95,8 @@ SQLAlchemy schema), Docker Compose (api + worker + postgres + redis).
 - `webhook_events(event_id)` PK — webhook idempotency
 - `catalog_read(store_id, product_id, available, updated_at)` — CQRS model
 - `users(id, token)` — eval-issued bearer tokens
+- `dead_letter_events(event_id, type, aggregate, payload, error, attempts, replayed_at)`
+- `store_locations(store_id, name, lat, lng)` — nearest-store bonus
 
 ## Event schemas
 

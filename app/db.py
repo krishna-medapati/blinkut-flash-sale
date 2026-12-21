@@ -100,7 +100,9 @@ users = Table(
 
 def make_engine(url=None):
     url = url or config.DATABASE_URL
-    kwargs = {}
+    # Pool sized for spike concurrency: default 5+10 makes reservers queue
+    # for a connection long before the database itself is the bottleneck.
+    kwargs = {"pool_size": 50, "max_overflow": 50, "pool_timeout": 30}
     if url.startswith("sqlite"):
         # timeout = how long a writer waits for the DB lock instead of erroring;
         # essential when 50 threads reserve at once in the concurrency test.
@@ -112,6 +114,9 @@ def make_engine(url=None):
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA busy_timeout=30000")
+            # NORMAL is the standard WAL durability/perf trade-off
+            # (FULL fsyncs every commit and caps write throughput).
+            cur.execute("PRAGMA synchronous=NORMAL")
             cur.close()
     metadata.create_all(engine)
     return engine

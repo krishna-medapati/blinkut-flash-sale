@@ -146,7 +146,7 @@ def test_reservation_ttl_release_returns_stock():
     with engine.begin() as conn:
         conn.execute(update(reservations).where(reservations.c.id == rid)
                      .values(expires_at=time.time() - 1))
-    assert release_expired(engine) >= 1
+    assert release_expired(engine, force=True) >= 1
     # Stock is back: a new reservation succeeds.
     r = client.post("/api/cart/reserve",
                     json={"store_id": "s-ttl", "product_id": "p1"})

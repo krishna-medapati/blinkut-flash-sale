@@ -27,7 +27,7 @@ BUSY_SLEEP = 0.05
 
 def tick():
     """One worker pass. Returns (released, processed, backlog)."""
-    released = release_expired(engine)
+    released = release_expired(engine, force=True)
     backlog = outbox_backlog(engine)
     # Adaptive batch: bigger bites when behind, always bounded.
     limit = min(MAX_BATCH, max(100, backlog))

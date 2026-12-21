@@ -12,6 +12,7 @@ rest match no row (rowcount=0) and get a clean 409. No application lock,
 no read-then-write race. This is the answer to "hardest race" in the
 walkthrough.
 """
+import threading
 import time
 import uuid
 
@@ -37,13 +38,26 @@ def _available(conn, store_id, product_id):
     return row[0] if row else None
 
 
-def release_expired(engine):
+_sweep_lock = threading.Lock()
+_last_sweep = 0.0
+
+
+def release_expired(engine, force=False):
     """Compensation: return stock of TTL-expired ACTIVE reservations.
 
     The status transition is itself atomic (WHERE status='ACTIVE'), so two
     workers racing to expire the same reservation release stock only once.
+    Throttled to one sweep/second per process: reserve() calls this on the
+    hot path, and 500 concurrent sweeps would serialise on the DB writer
+    for no benefit (TTL granularity is seconds anyway).
     """
+    global _last_sweep
     now = time.time()
+    if not force:
+        with _sweep_lock:
+            if now - _last_sweep < 1.0:
+                return 0
+            _last_sweep = now
     released = 0
     with engine.begin() as conn:
         rows = conn.execute(select(reservations).where(
