@@ -290,6 +290,20 @@ def eval_setup(body: EvalSetupBody):
             "stock": body.stock, "users": created}
 
 
+@app.get("/api/ops/dlq")
+def ops_dlq():
+    from app.events import list_dlq
+    return {"dead_letter": list_dlq(engine)}
+
+
+@app.post("/api/ops/dlq/replay")
+def ops_dlq_replay(body: dict | None = None):
+    """Replay dead-lettered events after a consumer fix.
+    Body optional: {"event_id": "..."} to replay just one."""
+    from app.events import replay_dlq
+    return replay_dlq(engine, (body or {}).get("event_id"))
+
+
 @app.get("/api/ops/summary")
 def ops_summary():
     from app.ops import summary

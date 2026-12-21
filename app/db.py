@@ -69,6 +69,28 @@ catalog_read = Table(
     Column("available", Integer, nullable=False),
     Column("updated_at", Float, nullable=False),
 )
+# Dead-letter queue: events whose consumer keeps failing. After
+# MAX_EVENT_ATTEMPTS the outbox row is parked (published=2) here with the
+# error, so one poison event cannot block the whole log; replay resets it.
+dead_letter = Table(
+    "dead_letter_events", metadata,
+    Column("event_id", String, primary_key=True),
+    Column("event_type", String, nullable=False),
+    Column("aggregate_id", String, nullable=False),
+    Column("payload", String, nullable=False),
+    Column("error", String, nullable=False),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("created_at", Float, nullable=False),
+    Column("replayed_at", Float, nullable=True),
+)
+# Store locations for nearest-store fulfilment (bonus).
+store_locations = Table(
+    "store_locations", metadata,
+    Column("store_id", String, primary_key=True),
+    Column("name", String, nullable=True),
+    Column("lat", Float, nullable=False),
+    Column("lng", Float, nullable=False),
+)
 users = Table(
     "users", metadata,
     Column("id", String, primary_key=True),
