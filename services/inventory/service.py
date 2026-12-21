@@ -20,7 +20,7 @@ from sqlalchemy import insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from app import config
-from app.db import inventory, reservations
+from app.db import inventory, orders, reservations
 from app.events import emit
 
 
@@ -69,6 +69,15 @@ def release_expired(engine, force=False):
                 reservations.c.id == r["id"],
                 reservations.c.status == "ACTIVE").values(status="EXPIRED"))
             if res.rowcount == 1:
+                # Lock order is reservation -> order -> inventory everywhere
+                # (see checkout.handle_payment_webhook), so the two paths
+                # cannot deadlock. A hold that timed out means the payment
+                # window closed: fail the pending order in the SAME txn so a
+                # late webhook can never confirm an order whose stock is gone.
+                conn.execute(update(orders).where(
+                    orders.c.reservation_id == r["id"],
+                    orders.c.status == "PENDING_PAYMENT").values(
+                    status="PAYMENT_FAILED"))
                 conn.execute(update(inventory).where(
                     inventory.c.store_id == r["store_id"],
                     inventory.c.product_id == r["product_id"]).values(
@@ -82,6 +91,18 @@ def release_expired(engine, force=False):
                       "available": _available(conn, r["store_id"], r["product_id"])})
                 released += 1
     return released
+
+
+def fail_orders_with_expired_holds(engine):
+    """Safety net for orders left PENDING_PAYMENT after their hold expired
+    (e.g. created before expiry also failed the order). Returns count."""
+    with engine.begin() as conn:
+        res = conn.execute(update(orders).where(
+            orders.c.status == "PENDING_PAYMENT",
+            orders.c.reservation_id.in_(select(reservations.c.id).where(
+                reservations.c.status == "EXPIRED"))).values(
+            status="PAYMENT_FAILED"))
+    return res.rowcount or 0
 
 
 def _by_idempotency_key(engine, key, store_id, product_id, qty):

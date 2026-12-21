@@ -14,7 +14,8 @@ import time
 
 from app.db import engine
 from app.events import outbox_backlog, process_outbox_once
-from services.inventory.service import release_expired
+from services.inventory.service import (fail_orders_with_expired_holds,
+                                        release_expired)
 
 logging.basicConfig(level=logging.INFO,
                     format='{"ts":"%(asctime)s","service":"worker","msg":"%(message)s"}')
@@ -28,6 +29,7 @@ BUSY_SLEEP = 0.05
 def tick():
     """One worker pass. Returns (released, processed, backlog)."""
     released = release_expired(engine, force=True)
+    fail_orders_with_expired_holds(engine)
     backlog = outbox_backlog(engine)
     # Adaptive batch: bigger bites when behind, always bounded.
     limit = min(MAX_BATCH, max(100, backlog))

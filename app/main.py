@@ -158,6 +158,7 @@ def _maintenance_loop(stop):
     while not stop.is_set():
         try:
             inventory_svc.release_expired(engine, force=True)
+            inventory_svc.fail_orders_with_expired_holds(engine)
             process_outbox_once(engine, limit=500)
             backoff = 1.0
             stop.wait(1.0)

@@ -72,40 +72,60 @@ def handle_payment_webhook(engine, event_id, order_id, succeeded):
             r = conn.execute(select(reservations).where(
                 reservations.c.id == order["reservation_id"])).mappings().first()
             new_status = "CONFIRMED" if succeeded else "PAYMENT_FAILED"
-            res = conn.execute(update(orders).where(
-                orders.c.id == order_id,
-                orders.c.status == "PENDING_PAYMENT").values(status=new_status))
-            if res.rowcount == 1:
+            # Claim the reservation first and only while it is still ACTIVE.
+            # If the hold already expired (stock was returned), a late
+            # payment result must NOT touch stock again: confirming would
+            # drive reserved negative / resell sold stock, and a late failure
+            # would release the same units twice.
+            claim = conn.execute(update(reservations).where(
+                reservations.c.id == r["id"],
+                reservations.c.status == "ACTIVE").values(
+                status="CONFIRMED" if succeeded else "RELEASED"))
+            if claim.rowcount == 0:
+                conn.execute(update(orders).where(
+                    orders.c.id == order_id,
+                    orders.c.status == "PENDING_PAYMENT").values(
+                    status="PAYMENT_FAILED"))
                 if succeeded:
-                    conn.execute(update(reservations).where(
-                        reservations.c.id == r["id"]).values(status="CONFIRMED"))
-                    conn.execute(update(inventory).where(
-                        inventory.c.store_id == r["store_id"],
-                        inventory.c.product_id == r["product_id"]).values(
-                        reserved=inventory.c.reserved - r["qty"]))
-                    emit(conn, "order.confirmed",
+                    # Customer was charged for stock we no longer hold:
+                    # surface it so payments can refund.
+                    emit(conn, "payment.refund_required",
                          f"{r['store_id']}:{r['product_id']}",
-                         {"store_id": r["store_id"],
-                          "product_id": r["product_id"], "order_id": order_id,
-                          "available": _available(conn, r["store_id"],
-                                                  r["product_id"])})
-                else:
-                    # Compensation: give the stock back.
-                    conn.execute(update(reservations).where(
-                        reservations.c.id == r["id"]).values(status="RELEASED"))
-                    conn.execute(update(inventory).where(
-                        inventory.c.store_id == r["store_id"],
-                        inventory.c.product_id == r["product_id"]).values(
-                        available=inventory.c.available + r["qty"],
-                        reserved=inventory.c.reserved - r["qty"]))
-                    emit(conn, "inventory.released",
-                         f"{r['store_id']}:{r['product_id']}",
-                         {"store_id": r["store_id"],
-                          "product_id": r["product_id"],
-                          "reservation_id": r["id"], "qty": r["qty"],
-                          "reason": "payment_failed",
-                          "available": _available(conn, r["store_id"],
-                                                  r["product_id"])})
+                         {"order_id": order_id, "reservation_id": r["id"],
+                          "reason": "paid_after_hold_expired"})
+            else:
+                res = conn.execute(update(orders).where(
+                    orders.c.id == order_id,
+                    orders.c.status == "PENDING_PAYMENT").values(
+                    status=new_status))
+                if res.rowcount == 1:
+                    if succeeded:
+                        conn.execute(update(inventory).where(
+                            inventory.c.store_id == r["store_id"],
+                            inventory.c.product_id == r["product_id"]).values(
+                            reserved=inventory.c.reserved - r["qty"]))
+                        emit(conn, "order.confirmed",
+                             f"{r['store_id']}:{r['product_id']}",
+                             {"store_id": r["store_id"],
+                              "product_id": r["product_id"],
+                              "order_id": order_id,
+                              "available": _available(conn, r["store_id"],
+                                                      r["product_id"])})
+                    else:
+                        # Compensation: give the stock back (once).
+                        conn.execute(update(inventory).where(
+                            inventory.c.store_id == r["store_id"],
+                            inventory.c.product_id == r["product_id"]).values(
+                            available=inventory.c.available + r["qty"],
+                            reserved=inventory.c.reserved - r["qty"]))
+                        emit(conn, "inventory.released",
+                             f"{r['store_id']}:{r['product_id']}",
+                             {"store_id": r["store_id"],
+                              "product_id": r["product_id"],
+                              "reservation_id": r["id"], "qty": r["qty"],
+                              "reason": "payment_failed",
+                              "available": _available(conn, r["store_id"],
+                                                      r["product_id"])})
             final = conn.execute(select(orders).where(
                 orders.c.id == order_id)).mappings().first()
             return dict(final), False

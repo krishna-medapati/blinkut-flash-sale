@@ -36,7 +36,7 @@ writers on the hot row instead of letting 100x traffic hit the DB.
 ## Status
 
 Day 1 (21 Dec 2026): core + waiting room + dashboard/AI ops + DLQ/chaos +
-bonus endpoints + deployment blueprint. **21 pytest tests passing.**
+bonus endpoints + deployment blueprint. **31 pytest tests passing.**
 Landing page at `/`, ops dashboard at `/dashboard`.
 
 | Item | Status |
@@ -122,7 +122,7 @@ Config: copy `.env.example` to `.env`. Key vars: `DATABASE_URL`,
 
 ```bash
 pip install pytest httpx
-python -m pytest tests -q   # 21 passed
+python -m pytest tests -q   # 31 passed
 ```
 
 Covers: zero oversell under 50-thread concurrency (stock 10 → exactly 10
