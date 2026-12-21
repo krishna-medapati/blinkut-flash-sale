@@ -1,0 +1,54 @@
+# Render blueprint — free-tier deployment prep (not yet deployed).
+# Krishna: create a free Render account, New > Blueprint, point it at this
+# repo, then set PAYMENT_WEBHOOK_SECRET in the dashboard to the test
+# secret from the India AI Open brief. Live link must stay up till 31 Jan.
+#
+# Free-tier notes (check current Render limits before submitting):
+# - Free web services sleep after inactivity (first request cold-starts);
+#   the eval hooks still work, just slower on the first hit.
+# - Free Postgres expires after a limited period on Render; if that ends
+#   before 31 Jan, use a free Neon Postgres and paste its DATABASE_URL
+#   instead (delete the databases block below).
+# - Redis is optional: without REDIS_URL the outbox still applies the
+#   read model and drains locally (documented fallback). Add a free
+#   Render Key Value instance and set REDIS_URL to use real Streams.
+services:
+  - type: web
+    name: blinkut-flash-sale
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: EVAL_MODE
+        value: "true"
+      - key: PAYMENT_WEBHOOK_SECRET
+        sync: false  # set in dashboard to the brief's test secret
+      - key: DATABASE_URL
+        fromDatabase:
+          name: blinkut-db
+          property: connectionString
+      - key: REDIS_URL
+        sync: false  # optional; empty = documented local fallback
+      - key: RESERVATION_TTL_SECONDS
+        value: "300"
+      - key: REQUIRE_AUTH
+        value: "false"
+  - type: worker
+    name: blinkut-worker
+    runtime: docker
+    plan: free
+    dockerCommand: python -m services.worker.worker
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: blinkut-db
+          property: connectionString
+      - key: REDIS_URL
+        sync: false
+      - key: EVAL_MODE
+        value: "true"
+databases:
+  - name: blinkut-db
+    plan: free
+    databaseName: blinkut
+    user: blinkut

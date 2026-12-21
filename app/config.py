@@ -1,6 +1,9 @@
 import os
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./blinkut.db")
+# Render/Heroku-style URLs start postgres:// ; SQLAlchemy needs postgresql://
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
 EVAL_MODE = os.getenv("EVAL_MODE", "false").lower() in ("1", "true", "yes")
 RESERVATION_TTL_SECONDS = int(os.getenv("RESERVATION_TTL_SECONDS", "300"))
 PAYMENT_WEBHOOK_SECRET = os.getenv("PAYMENT_WEBHOOK_SECRET", "whsec_aiopen_r2_test")
