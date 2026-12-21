@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+import threading as _threading
 from collections import defaultdict, deque
 
 from fastapi import FastAPI, Header, HTTPException, Request
@@ -19,7 +20,7 @@ from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import insert, select, update
 
 from app import config
-from app.db import catalog_read, engine, inventory, users
+from app.db import catalog_read, engine, inventory, reservations, users
 from app.events import process_outbox_once
 from services.catalog import service as catalog
 from services.checkout import service as checkout_svc
@@ -40,7 +41,20 @@ async def _lifespan(_app):
     # and waiting room bound the real work.
     import anyio
     anyio.to_thread.current_default_thread_limiter().total_tokens = 200
+    # Render's free plan has no background workers, so the web process runs
+    # the same maintenance tick as services/worker: expire TTL reservations
+    # and drain the outbox even when no traffic arrives. Both operations
+    # are idempotent, so running alongside a separate worker is safe.
+    stop_bg = _threading.Event()
+    bg = None
+    if config.BACKGROUND_WORKER:
+        bg = _threading.Thread(target=_maintenance_loop, args=(stop_bg,),
+                               name="maintenance", daemon=True)
+        bg.start()
     yield
+    stop_bg.set()
+    if bg:
+        bg.join(timeout=3)
     # Graceful shutdown: stop admitting new work (middleware returns 503,
     # /health + /ready stay up for the platform), drain the outbox once so
     # committed events publish before exit, then close the DB pool.
@@ -132,8 +146,25 @@ def check_auth(authorization):
     return row["id"]
 
 
-import threading as _threading
 _sync_lock = _threading.Lock()
+
+
+def _maintenance_loop(stop):
+    """In-process worker: release expired reservations + drain the outbox.
+
+    Backs off on errors (cap 30s) and never dies; state is durable in the DB
+    so a missed tick only delays work."""
+    backoff = 1.0
+    while not stop.is_set():
+        try:
+            inventory_svc.release_expired(engine, force=True)
+            process_outbox_once(engine, limit=500)
+            backoff = 1.0
+            stop.wait(1.0)
+        except Exception as exc:  # keep the loop alive
+            log.warning("maintenance tick failed: %s", exc)
+            stop.wait(backoff)
+            backoff = min(30.0, backoff * 2)
 
 
 def _sync_read_model(store_id=None):
@@ -341,6 +372,14 @@ def eval_setup(body: EvalSetupBody):
     count = body.users if isinstance(body.users, int) else len(body.users)
     created = []
     with engine.begin() as conn:
+        # Stock is being reset to a fresh full count, so any ACTIVE hold on
+        # this product is retired WITHOUT returning stock. Otherwise its TTL
+        # expiry would later add qty on top of the reset and push
+        # available above total (an oversell hole).
+        conn.execute(update(reservations).where(
+            reservations.c.store_id == body.store_id,
+            reservations.c.product_id == body.product_id,
+            reservations.c.status == "ACTIVE").values(status="EXPIRED"))
         existing = conn.execute(select(inventory).where(
             inventory.c.store_id == body.store_id,
             inventory.c.product_id == body.product_id)).first()

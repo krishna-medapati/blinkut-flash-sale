@@ -1,4 +1,4 @@
-# Render blueprint — free-tier deployment prep (not yet deployed).
+# Render blueprint — free-tier deployment.
 # Krishna: create a free Render account, New > Blueprint, point it at this
 # repo, then set PAYMENT_WEBHOOK_SECRET in the dashboard to the test
 # secret from the India AI Open brief. Live link must stay up till 31 Jan.
@@ -34,7 +34,8 @@ services:
       - key: REQUIRE_AUTH
         value: "false"
   # No separate worker: Render free plan has no background workers.
-  # Outbox/TTL processing runs in the web process (documented fallback);
+  # A maintenance thread in the web process (BACKGROUND_WORKER, default
+  # true) expires TTL reservations and drains the outbox every second;
   # services/worker is used in docker-compose / paid deployments.
 
 databases:

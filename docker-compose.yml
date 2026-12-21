@@ -9,6 +9,7 @@ services:
       EVAL_MODE: "${EVAL_MODE:-true}"
       PAYMENT_WEBHOOK_SECRET: "${PAYMENT_WEBHOOK_SECRET:-whsec_aiopen_r2_test}"
       RESERVATION_TTL_SECONDS: "${RESERVATION_TTL_SECONDS:-300}"
+      BACKGROUND_WORKER: "false"  # dedicated worker service below
     depends_on:
       - postgres
       - redis

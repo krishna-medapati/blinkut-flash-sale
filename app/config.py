@@ -20,3 +20,8 @@ WAITING_ROOM_WINDOW_SECONDS = int(os.getenv("WAITING_ROOM_WINDOW_SECONDS", "10")
 WAITING_ROOM_MAX_ADMITTED = int(os.getenv("WAITING_ROOM_MAX_ADMITTED", "100"))
 ADMISSION_TTL_SECONDS = int(os.getenv("ADMISSION_TTL_SECONDS", "60"))
 WAITING_ROOM_ADMIT_PER_SECOND = int(os.getenv("WAITING_ROOM_ADMIT_PER_SECOND", "100"))
+
+# In-process maintenance loop (TTL expiry + outbox drain). Needed on hosts
+# with no background workers (Render free). Set false when services/worker
+# runs separately (docker-compose sets this on the api container).
+BACKGROUND_WORKER = os.getenv("BACKGROUND_WORKER", "true").lower() in ("1", "true", "yes")
