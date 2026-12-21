@@ -25,6 +25,7 @@ from services.catalog import service as catalog
 from services.checkout import service as checkout_svc
 from services.inventory import service as inventory_svc
 from services.inventory.service import NotFound, SoldOut
+from services.waiting_room import waiting_room
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
 log = logging.getLogger("blinkut")
@@ -142,8 +143,19 @@ def list_products(store_id: str, authorization: str | None = Header(None)):
 
 
 @app.post("/api/cart/reserve")
-def reserve(body: ReserveBody, authorization: str | None = Header(None)):
+def reserve(body: ReserveBody, authorization: str | None = Header(None),
+            x_admission_token: str | None = Header(None, alias="X-Admission-Token")):
     user_id = check_auth(authorization) or body.user_id
+    # M5 waiting room: under a spike, shed to a FIFO queue with a clean
+    # 429 + Retry-After + position instead of slamming the inventory row.
+    queued = waiting_room.check(body.store_id, body.product_id,
+                                x_admission_token)
+    if queued:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "waiting room: flash sale queue",
+                     **queued},
+            headers={"Retry-After": str(queued["retry_after"])})
     try:
         result = inventory_svc.reserve(engine, body.store_id, body.product_id,
                                        body.qty, user_id)
@@ -153,6 +165,26 @@ def reserve(body: ReserveBody, authorization: str | None = Header(None)):
         raise HTTPException(404, str(e))
     _sync_read_model(body.store_id)
     return result
+
+
+class WaitingRoomBody(BaseModel):
+    store_id: str = Field(validation_alias=AliasChoices("store_id", "storeId"))
+    product_id: str = Field(validation_alias=AliasChoices("product_id", "productId"))
+
+
+@app.post("/api/waiting-room/join")
+def waiting_room_join(body: WaitingRoomBody):
+    """Join the flash-sale queue; poll status until admitted, then call
+    /api/cart/reserve with header X-Admission-Token: <queue_token>."""
+    return waiting_room.join(body.store_id, body.product_id)
+
+
+@app.get("/api/waiting-room/{queue_token}")
+def waiting_room_status(queue_token: str):
+    status = waiting_room.status(queue_token)
+    if not status:
+        raise HTTPException(404, "queue token not found or expired")
+    return status
 
 
 @app.post("/api/checkout")

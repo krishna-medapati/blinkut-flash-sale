@@ -74,3 +74,11 @@ def process_outbox_once(engine, limit=100):
                          .values(published=1))
             done += 1
     return done
+
+
+def outbox_backlog(engine):
+    """Unpublished outbox rows — the worker's backpressure signal."""
+    from sqlalchemy import func
+    with engine.connect() as conn:
+        return conn.execute(select(func.count()).select_from(outbox)
+                            .where(outbox.c.published == 0)).scalar() or 0
