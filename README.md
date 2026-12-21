@@ -25,7 +25,7 @@ bonus endpoints + deployment blueprint. **19 pytest tests passing.**
 | M7 Observability: JSON logs, correlation IDs, `/metrics`, `/dashboard`, AI ops | Done |
 | G1/G2 Chaos test + DLQ replay tool | Done (`tests/test_dlq_chaos.py`, `loadtest/chaos.md`) |
 | Bonus: nearest-store fulfilment, restock suggestions | Done |
-| Deployment | `render.yaml` blueprint ready; account/deploy pending Krishna |
+| Deployment | Live: https://blinkut-flash-sale.onrender.com (Render free, verified eval flow 21 Dec) |
 
 ## API contract (exact endpoints)
 
@@ -77,7 +77,7 @@ Config: copy `.env.example` to `.env`. Key vars: `DATABASE_URL`,
 `WAITING_ROOM_THRESHOLD`, `WAITING_ROOM_MAX_ADMITTED`,
 `WAITING_ROOM_ADMIT_PER_SECOND`, `ADMISSION_TTL_SECONDS`.
 
-## Deploy (Render free tier, blueprint ready)
+## Deploy (Render free tier) — live at https://blinkut-flash-sale.onrender.com
 
 1. Create a free Render account, **New → Blueprint**, point it at this repo
    (`render.yaml` creates web + worker + Postgres).
