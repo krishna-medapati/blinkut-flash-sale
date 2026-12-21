@@ -9,10 +9,35 @@ oversold. No store may sell more than it has.
 Stack: Python + FastAPI, Postgres in production (SQLite locally),
 Redis Streams broker (graceful fallback), Docker Compose.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  C[Client] --> G[Gateway: auth · rate limit · waiting room · RED metrics]
+  G --> CAT[Catalog CQRS read model + cache]
+  G --> INV[Inventory: atomic UPDATE WHERE available>=qty]
+  G --> CHK[Checkout saga + signed webhook]
+  INV --> DB[(Postgres: inventory · reservations · orders · outbox)]
+  CHK --> DB
+  DB --> W[Worker: publish, expire TTL, DLQ/replay]
+  W --> R[Redis Streams]
+  W --> CAT
+  G --> OPS[Dashboard / AI ops from real DB state]
+```
+
+Key decisions (full reasoning in ARCHITECTURE.md): strong consistency
+only for stock/money, eventual for catalog; last-unit race solved by one
+atomic conditional UPDATE, not app locks; layered idempotency (reserve
+key, checkout key, webhook event PK, atomic status transitions);
+transactional outbox instead of dual writes; Redis Streams over Kafka
+for operational simplicity at this scale; waiting-room admission bounds
+writers on the hot row instead of letting 100x traffic hit the DB.
+
 ## Status
 
 Day 1 (21 Dec 2026): core + waiting room + dashboard/AI ops + DLQ/chaos +
-bonus endpoints + deployment blueprint. **19 pytest tests passing.**
+bonus endpoints + deployment blueprint. **21 pytest tests passing.**
+Landing page at `/`, ops dashboard at `/dashboard`.
 
 | Item | Status |
 | --- | --- |
@@ -30,7 +55,9 @@ bonus endpoints + deployment blueprint. **19 pytest tests passing.**
 ## API contract (exact endpoints)
 
 - `GET /api/stores/:storeId/products`
-- `POST /api/cart/reserve` `{store_id, product_id, qty}` → `{reservation_id}`;
+- `POST /api/cart/reserve` `{store_id, product_id, qty}` + optional
+  `Idempotency-Key` header → `{reservation_id}` (retry with same key =
+  same reservation, stock decremented once);
   409 sold out, 429 + `Retry-After` + queue position when in waiting room
   (then poll `/api/waiting-room/{token}`, retry with `X-Admission-Token`)
 - `POST /api/checkout` `{reservation_id}` + `Idempotency-Key` header → order
@@ -43,7 +70,8 @@ bonus endpoints + deployment blueprint. **19 pytest tests passing.**
 Ops / bonus endpoints:
 
 - `GET /dashboard` — RED metrics, stock, orders, events, DLQ, queue
-- `GET /health`, `GET /metrics`, `GET /api/ops/summary`
+- `GET /health` (liveness), `GET /ready` (DB readiness, 503 on shutdown),
+  `GET /metrics` (incl. p50/p95/p99), `GET /api/ops/summary`
 - `POST /api/ops/ask` `{"question": "any oversell?"}` — data-backed AI ops
   (order status, oversell invariant, stock, error rate, DLQ, sale summary)
 - `GET /api/ops/dlq`, `POST /api/ops/dlq/replay` `{"event_id": "..."}` (optional)
@@ -94,11 +122,12 @@ Config: copy `.env.example` to `.env`. Key vars: `DATABASE_URL`,
 
 ```bash
 pip install pytest httpx
-python -m pytest tests -q   # 19 passed
+python -m pytest tests -q   # 21 passed
 ```
 
 Covers: zero oversell under 50-thread concurrency (stock 10 → exactly 10
-succeed), idempotent checkout, webhook signature + double-webhook
+succeed), reserve + checkout idempotency, readiness/percentile metrics,
+webhook signature + double-webhook
 idempotency, payment-failure compensation, TTL release, waiting-room
 429/admission, cache invalidation, dashboard/ops answers, broker-down
 outbox drain, poison-event DLQ + replay, nearest-store, restock, and the
@@ -113,18 +142,37 @@ BASE_URL=http://localhost:8000 python loadtest/load_test.py
 ```
 
 Local results, 21 Dec 2026 (single uvicorn process, SQLite WAL, shared
-dev box under heavy unrelated load — load average >12; Postgres on the
-deployment should do better, rerun there before submission):
+dev box; Postgres on the deployment should do better — these are honest
+local numbers, not production claims):
 
-| Scenario | Throughput | p50 | p95 | Result |
-| --- | --- | --- | --- | --- |
-| 200 VUs race, stock=100 | 67.3 rps | 1916ms | 2745ms | exactly 100×200 + 100×409, 0 errors, available=0 |
-| 500 VUs race, stock=100 | 53.3 rps | 4316ms | 8867ms | exactly 100×200 + 400×409, 0 errors, available=0 |
+| Scenario | Throughput | p50 | p95 | p99 | Result |
+| --- | --- | --- | --- | --- | --- |
+| 200 VUs race, stock=100 | 86.4 rps | 1387ms | 2003ms | 2274ms | exactly 100×200 + 100×409, 0 other errors, available=0 |
+| 1000 VUs race, stock=100 | 79.3 rps | 8130ms | 11939ms | 12155ms | exactly 100×200, 355×409 sold-out, 545×429 waiting-room shed, available=0 |
 
+The 1000-VU run shows spike protection working: excess demand is shed
+cleanly with 429 + queue position instead of overselling or 5xx-ing.
 Sequential reserve latency ≈ 9ms median. The bottleneck is the single
 hot inventory row + SQLite's single writer — exactly the "what breaks
 first" story in ARCHITECTURE.md. Correctness (zero oversell) holds at
-both concurrencies; latency is the trade-off to improve on Postgres.
+every concurrency; tail latency under a full spike is the trade-off.
+
+## Known limitations (honest)
+
+- Services are modules in one repo / one deployed instance, not separate
+  microservice deployments; contracts are the module + event boundaries.
+- Waiting-room and rate-limit state are in-memory (single instance).
+  Multi-instance moves the queue to a Redis sorted set, same contract.
+- No Redis counter in front of the DB for hot SKUs yet: the waiting room
+  bounds writers and the atomic UPDATE is the correctness guard. A Redis
+  pre-counter is the next optimisation, but it must never become the
+  source of truth (drift would risk oversell).
+- Load numbers are local SQLite, not the Render/Postgres deployment;
+  free tier also cold-starts (~50s) after idle.
+- Redis is optional on free tier; without it the outbox drains locally
+  (durable, but no cross-instance consumer groups).
+- Auth is eval-token based; `REQUIRE_AUTH=true` enforces it, a real
+  deployment would use proper user auth + per-user rate limits.
 
 ## AI usage log
 

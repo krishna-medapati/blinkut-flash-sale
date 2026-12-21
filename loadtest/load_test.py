@@ -5,12 +5,13 @@ are released together, so wall time measures the API, not client setup.
 
 Run the API first, then:
   BASE_URL=http://localhost:8000 python loadtest/load_test.py
-Env: VUS (default 200), STOCK (default 100).
+Env: VUS (default 200; try VUS=1000 STOCK=100 for the brief scenario),
+STOCK (default 100). 429s mean waiting-room/rate-limit shedding kicked
+in (lower WAITING_ROOM_THRESHOLD to demo it); 409 = clean sold-out.
 Expected: exactly STOCK x 200, rest clean 409, available ends at 0.
 """
 import asyncio
 import os
-import statistics
 import time
 from collections import Counter
 
@@ -47,11 +48,13 @@ async def main():
 
         codes = [c for c, _ in results]
         lat = sorted(ms for _, ms in results)
-        p95 = lat[int(0.95 * len(lat)) - 1]
+        def pct(q):
+            return lat[min(len(lat) - 1, int(q * len(lat)))]
+        p50, p95, p99 = pct(0.50), pct(0.95), pct(0.99)
         final = (await client.get("/api/stores/load-store/products")).json()
         print(f"VUs={VUS} stock={STOCK} wall={wall:.2f}s "
-              f"rps={VUS / wall:.1f} p50={statistics.median(lat):.1f}ms "
-              f"p95={p95:.1f}ms max={lat[-1]:.1f}ms")
+              f"rps={VUS / wall:.1f} p50={p50:.1f}ms "
+              f"p95={p95:.1f}ms p99={p99:.1f}ms max={lat[-1]:.1f}ms")
         print(f"status codes: {dict(Counter(codes))}")
         print(f"200={codes.count(200)} 409={codes.count(409)} "
               f"other={len(codes) - codes.count(200) - codes.count(409)} "

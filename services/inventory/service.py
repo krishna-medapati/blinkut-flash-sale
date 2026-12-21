@@ -17,6 +17,7 @@ import time
 import uuid
 
 from sqlalchemy import insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app import config
 from app.db import inventory, reservations
@@ -83,12 +84,50 @@ def release_expired(engine, force=False):
     return released
 
 
-def reserve(engine, store_id, product_id, qty=1, user_id=None):
+def _by_idempotency_key(engine, key, store_id, product_id, qty):
+    with engine.connect() as conn:
+        row = conn.execute(select(reservations).where(
+            reservations.c.idempotency_key == key)).mappings().first()
+    if not row:
+        return None
+    if (row["store_id"], row["product_id"], row["qty"]) != (store_id, product_id, qty):
+        raise ValueError("idempotency key reused with different request")
+    return {"reservation_id": row["id"], "store_id": row["store_id"],
+            "product_id": row["product_id"], "qty": row["qty"],
+            "status": row["status"], "expires_at": row["expires_at"],
+            "idempotent_replay": True}
+
+
+def reserve(engine, store_id, product_id, qty=1, user_id=None,
+            idempotency_key=None):
+    """Reserve with optional Idempotency-Key: a retry/double-click with
+    the same key returns the SAME reservation, stock decremented once.
+    The unique constraint is the race guard; the loser of a concurrent
+    duplicate rolls back (including its stock decrement) and replays."""
     if qty <= 0:
         raise ValueError("qty must be positive")
+    if idempotency_key:
+        existing = _by_idempotency_key(engine, idempotency_key,
+                                       store_id, product_id, qty)
+        if existing:
+            return existing
     release_expired(engine)
     reservation_id = str(uuid.uuid4())
     now = time.time()
+    try:
+        return _reserve_txn(engine, store_id, product_id, qty, user_id,
+                            idempotency_key, reservation_id, now)
+    except IntegrityError:
+        if idempotency_key:
+            existing = _by_idempotency_key(engine, idempotency_key,
+                                           store_id, product_id, qty)
+            if existing:
+                return existing
+        raise
+
+
+def _reserve_txn(engine, store_id, product_id, qty, user_id,
+                 idempotency_key, reservation_id, now):
     with engine.begin() as conn:
         if _available(conn, store_id, product_id) is None:
             raise NotFound("store/product not seeded")
@@ -103,7 +142,8 @@ def reserve(engine, store_id, product_id, qty=1, user_id=None):
         conn.execute(insert(reservations).values(
             id=reservation_id, store_id=store_id, product_id=product_id,
             qty=qty, user_id=user_id, status="ACTIVE",
-            expires_at=now + config.RESERVATION_TTL_SECONDS, created_at=now))
+            expires_at=now + config.RESERVATION_TTL_SECONDS, created_at=now,
+            idempotency_key=idempotency_key))
         emit(conn, "inventory.reserved", f"{store_id}:{product_id}",
              {"store_id": store_id, "product_id": product_id,
               "reservation_id": reservation_id, "qty": qty,

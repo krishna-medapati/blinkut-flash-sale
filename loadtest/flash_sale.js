@@ -1,6 +1,7 @@
 // k6 load test: hammer one product, prove zero oversell + measure p95.
 // Run:  BASE_URL=http://localhost:8000 k6 run loadtest/flash_sale.js
-// Setup seeds stock=100; 200 VUs reserve once each.
+// Setup seeds STOCK (default 100); VUS (default 200, try 1000) reserve once each.
+// Env: VUS=1000 STOCK=100 k6 run loadtest/flash_sale.js
 // Expected: exactly 100 x 200, 100 x 409, 0 oversell, error rate = 409s only.
 import http from 'k6/http';
 import { check } from 'k6';
@@ -9,24 +10,26 @@ import { Counter } from 'k6/metrics';
 const reserved = new Counter('reserved_ok');
 const soldOut = new Counter('sold_out_409');
 const BASE = __ENV.BASE_URL || 'http://localhost:8000';
+const VUS = parseInt(__ENV.VUS || '200');
+const STOCK = parseInt(__ENV.STOCK || '100');
 
 export const options = {
   scenarios: {
     flash_sale: {
       executor: 'per-vu-iterations',
-      vus: 200,
+      vus: VUS,
       iterations: 1,
       maxDuration: '60s',
     },
   },
   thresholds: {
-    http_req_duration: ['p(95)<500'],
+    http_req_duration: ['p(95)<500', 'p(99)<1000'],
   },
 };
 
 export function setup() {
   const res = http.post(`${BASE}/api/eval/setup`, JSON.stringify({
-    store_id: 'load-store', product_id: 'hot-product', stock: 100, users: 200,
+    store_id: 'load-store', product_id: 'hot-product', stock: STOCK, users: VUS,
   }), { headers: { 'Content-Type': 'application/json' } });
   check(res, { 'setup ok': (r) => r.status === 200 });
   return { users: res.json('users') };

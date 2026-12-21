@@ -109,3 +109,26 @@ Ordering guaranteed per aggregate by outbox insertion order.
 | `inventory.released` | store_id, product_id, reservation_id, qty, reason (`ttl_expired`/`payment_failed`), available |
 | `order.created` | store_id, product_id, order_id, reservation_id, available |
 | `order.confirmed` | store_id, product_id, order_id, available |
+
+## Indexes, pooling, hot-SKU strategy
+
+- Inventory reserve is a primary-key point update on
+  `(store_id, product_id)` — never a scan. Supporting indexes:
+  `reservations(status, expires_at)` for the TTL sweep,
+  `outbox_events(published, created_at)` for drain order,
+  `orders(status, created_at)`, `catalog_read(product_id)`, plus unique
+  idempotency keys on reserve/checkout. Created idempotently on boot for
+  already-deployed databases.
+- Connection pool 50 + 50 overflow, `pool_pre_ping`, 30s timeout; the
+  waiting room bounds concurrent writers well below pool exhaustion.
+- Hot SKU today: waiting-room admission (concurrency + admissions/sec
+  caps) in front of the atomic UPDATE. Next step at larger scale: shard
+  stock per product and/or a Redis admission counter — as a shedder,
+  never as source of truth.
+
+## Health, readiness, shutdown
+
+`GET /health` = liveness (no DB). `GET /ready` = DB reachable and not
+shutting down (503 otherwise) for load-balancer routing. On shutdown the
+app stops admitting new work (503 + Retry-After, probes stay up), drains
+the outbox once, and disposes the pool; uvicorn drains in-flight requests.

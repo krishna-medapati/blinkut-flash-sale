@@ -41,6 +41,16 @@ async def _lifespan(_app):
     import anyio
     anyio.to_thread.current_default_thread_limiter().total_tokens = 200
     yield
+    # Graceful shutdown: stop admitting new work (middleware returns 503,
+    # /health + /ready stay up for the platform), drain the outbox once so
+    # committed events publish before exit, then close the DB pool.
+    # In-flight requests finish normally — uvicorn drains connections.
+    _state["shutting_down"] = True
+    try:
+        process_outbox_once(engine)
+    except Exception:
+        pass  # outbox is durable; next boot/worker drains it
+    engine.dispose()
 
 
 app = FastAPI(title="Blinkut Flash Sale", version="0.1.0",
@@ -49,7 +59,20 @@ app = FastAPI(title="Blinkut Flash Sale", version="0.1.0",
 
 # --- RED metrics (Rate, Errors, Duration) ---------------------------------
 metrics = {"requests": 0, "errors": 0, "latency_ms_total": 0.0,
-           "by_status": defaultdict(int)}
+           "by_status": defaultdict(int), "latency_samples": deque(maxlen=2000)}
+_state = {"shutting_down": False}
+
+
+def latency_percentiles():
+    """p50/p95/p99 from the bounded in-memory sample window."""
+    samples = sorted(metrics["latency_samples"])
+    if not samples:
+        return {"p50_latency_ms": 0, "p95_latency_ms": 0, "p99_latency_ms": 0}
+    def pct(q):
+        return round(samples[min(len(samples) - 1,
+                                 int(q * len(samples)))], 2)
+    return {"p50_latency_ms": pct(0.50), "p95_latency_ms": pct(0.95),
+            "p99_latency_ms": pct(0.99)}
 
 # --- Rate limiting: sliding window per client IP ---------------------------
 _hits = defaultdict(deque)
@@ -58,6 +81,11 @@ _hits = defaultdict(deque)
 @app.middleware("http")
 async def observability_and_limits(request: Request, call_next):
     correlation_id = request.headers.get("X-Correlation-ID", str(uuid.uuid4()))
+    if _state["shutting_down"] and request.url.path not in ("/health", "/ready"):
+        return JSONResponse(status_code=503,
+                            content={"detail": "shutting down"},
+                            headers={"Retry-After": "5",
+                                     "X-Correlation-ID": correlation_id})
     start = time.time()
     client = request.client.host if request.client else "unknown"
     window = _hits[client]
@@ -74,6 +102,7 @@ async def observability_and_limits(request: Request, call_next):
     latency_ms = (time.time() - start) * 1000
     metrics["requests"] += 1
     metrics["latency_ms_total"] += latency_ms
+    metrics["latency_samples"].append(latency_ms)
     metrics["by_status"][response.status_code] += 1
     if response.status_code >= 500:
         metrics["errors"] += 1
@@ -149,7 +178,32 @@ class EvalSetupBody(BaseModel):
 # --- Endpoints --------------------------------------------------------------
 @app.get("/health")
 def health():
+    """Liveness: process is up. Cheap, no DB — safe for platform probes."""
     return {"status": "ok"}
+
+
+@app.get("/ready")
+def ready():
+    """Readiness: DB reachable and not shutting down. Load balancers
+    should route only when this is 200; /health alone is liveness."""
+    if _state["shutting_down"]:
+        return JSONResponse(status_code=503,
+                            content={"status": "shutting_down"})
+    try:
+        from sqlalchemy import text as _text
+        with engine.connect() as conn:
+            conn.execute(_text("SELECT 1"))
+    except Exception:
+        return JSONResponse(status_code=503,
+                            content={"status": "db_unreachable"})
+    return {"status": "ready", "db": "ok"}
+
+
+@app.get("/")
+def root():
+    from fastapi.responses import HTMLResponse
+    from app.ui import landing
+    return HTMLResponse(landing())
 
 
 @app.get("/metrics")
@@ -157,6 +211,7 @@ def get_metrics():
     n = metrics["requests"] or 1
     return {"requests": metrics["requests"], "errors": metrics["errors"],
             "avg_latency_ms": round(metrics["latency_ms_total"] / n, 2),
+            **latency_percentiles(),
             "by_status": dict(metrics["by_status"])}
 
 
@@ -170,7 +225,8 @@ def list_products(store_id: str, authorization: str | None = Header(None)):
 
 @app.post("/api/cart/reserve")
 def reserve(body: ReserveBody, authorization: str | None = Header(None),
-            x_admission_token: str | None = Header(None, alias="X-Admission-Token")):
+            x_admission_token: str | None = Header(None, alias="X-Admission-Token"),
+            idempotency_key: str | None = Header(None, alias="Idempotency-Key")):
     user_id = check_auth(authorization) or body.user_id
     # M5 waiting room: under a spike, shed to a FIFO queue with a clean
     # 429 + Retry-After + position instead of slamming the inventory row.
@@ -184,11 +240,14 @@ def reserve(body: ReserveBody, authorization: str | None = Header(None),
             headers={"Retry-After": str(queued["retry_after"])})
     try:
         result = inventory_svc.reserve(engine, body.store_id, body.product_id,
-                                       body.qty, user_id)
+                                       body.qty, user_id,
+                                       idempotency_key=idempotency_key)
     except SoldOut:
         raise HTTPException(409, "sold out")
     except NotFound as e:
         raise HTTPException(404, str(e))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
     catalog.invalidate(body.store_id)
     return result
 
@@ -381,42 +440,10 @@ def ops_ask(body: dict):
 
 @app.get("/dashboard")
 def dashboard():
-    """M7 dashboard: RED metrics, stock, orders, events, DLQ, queue.
-    Server-rendered, auto-refreshes; no JS build step to break."""
+    """M7 dashboard: RED metrics (incl. p95/p99), invariant banner,
+    stock, outbox, DLQ, queue. Server-rendered (app/ui.py), escaped,
+    auto-refreshes; no JS build step to break."""
     from fastapi.responses import HTMLResponse
     from app.ops import summary
-    d = summary(engine, metrics)
-    m = d["metrics"]
-    inv_rows = "".join(
-        f"<tr><td>{r['store_id']}</td><td>{r['product_id']}</td>"
-        f"<td>{r['available']}</td><td>{r['reserved']}</td><td>{r['total']}</td></tr>"
-        for r in d["inventory"]) or "<tr><td colspan=5>no inventory seeded</td></tr>"
-    ev_rows = "".join(
-        f"<tr><td>{e['type']}</td><td>{e['aggregate']}</td>"
-        f"<td>{e['published']}</td><td>{e['age_s']}s</td></tr>"
-        for e in d["recent_events"]) or "<tr><td colspan=4>no events yet</td></tr>"
-    html = f"""<!doctype html><html><head><title>Blinkut Flash Sale — Ops</title>
-<meta http-equiv="refresh" content="5">
-<style>body{{font-family:system-ui;margin:2rem;background:#0f1115;color:#e6e6e6}}
-.card{{display:inline-block;background:#1a1e27;border-radius:12px;padding:1rem 1.4rem;margin:.4rem}}
-.big{{font-size:1.8rem;font-weight:700}} table{{border-collapse:collapse;margin:1rem 0}}
-td,th{{border:1px solid #333;padding:.35rem .8rem;text-align:left}}
-.ok{{color:#4ade80}} .bad{{color:#f87171}}</style></head><body>
-<h1>Blinkut Flash Sale — Ops Dashboard</h1>
-<div class="card"><div class="big">{m['requests']}</div>requests</div>
-<div class="card"><div class="big">{m['error_rate']:.2%}</div>error rate</div>
-<div class="card"><div class="big">{m['avg_latency_ms']}ms</div>avg latency</div>
-<div class="card"><div class="big">{d['orders']['CONFIRMED']}</div>orders confirmed</div>
-<div class="card"><div class="big">{d['reservations']['ACTIVE']}</div>active reservations</div>
-<div class="card"><div class="big">{d['outbox_pending']}</div>outbox pending</div>
-<div class="card"><div class="big">{d['outbox_dead']}</div>DLQ events</div>
-<p>Oversell violations: <b class="{'bad' if d['oversell_violations'] else 'ok'}">
-{len(d['oversell_violations'])}</b> · Waiting room: {d['waiting_room']}
-· By status: {m['by_status']}</p>
-<h2>Inventory (source of truth)</h2>
-<table><tr><th>store</th><th>product</th><th>available</th><th>reserved</th><th>total</th></tr>{inv_rows}</table>
-<h2>Recent events (outbox)</h2>
-<table><tr><th>type</th><th>aggregate</th><th>published</th><th>age</th></tr>{ev_rows}</table>
-<p>Ask the ops assistant: POST /api/ops/ask {{"question": "any oversell?"}}</p>
-</body></html>"""
-    return HTMLResponse(html)
+    from app.ui import dashboard as render_dashboard
+    return HTMLResponse(render_dashboard(summary(engine, metrics)))

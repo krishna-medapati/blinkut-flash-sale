@@ -5,8 +5,8 @@ SQLAlchemy Core. The zero-oversell guarantee does NOT come from Python locks:
 it comes from a single atomic UPDATE ... WHERE available >= qty (see
 services/inventory), which both databases execute atomically per row.
 """
-from sqlalchemy import (Column, Float, Integer, MetaData, String, Table,
-                        create_engine, event)
+from sqlalchemy import (Column, Float, Index, Integer, MetaData, String,
+                        Table, create_engine, event, inspect, text)
 
 from app import config
 
@@ -31,6 +31,9 @@ reservations = Table(
     Column("status", String, nullable=False),
     Column("expires_at", Float, nullable=False),
     Column("created_at", Float, nullable=False),
+    # Reserve idempotency: retries/double-clicks with same key return same
+    # reservation instead of double-reserving (unique, nullable).
+    Column("idempotency_key", String, nullable=True, unique=True),
 )
 orders = Table(
     "orders", metadata,
@@ -97,6 +100,18 @@ users = Table(
     Column("token", String, nullable=False, unique=True),
 )
 
+# Indexes for hot paths (item 9): TTL sweep, outbox drain ordering,
+# order/reservation lookups. Inventory itself is PK (store_id, product_id),
+# so the atomic reserve UPDATE is a PK point update, never a table scan.
+Index("ix_reservations_status_expires", reservations.c.status,
+      reservations.c.expires_at)
+Index("ix_reservations_store_product", reservations.c.store_id,
+      reservations.c.product_id)
+Index("ix_outbox_published_created", outbox.c.published, outbox.c.created_at)
+Index("ix_outbox_aggregate_created", outbox.c.aggregate_id, outbox.c.created_at)
+Index("ix_orders_status_created", orders.c.status, orders.c.created_at)
+Index("ix_catalog_product", catalog_read.c.product_id)
+
 
 def make_engine(url=None):
     url = url or config.DATABASE_URL
@@ -119,7 +134,41 @@ def make_engine(url=None):
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.close()
     metadata.create_all(engine)
+    _migrate(engine)
     return engine
+
+
+def _migrate(engine):
+    """Idempotent in-place upgrades for already-deployed databases
+    (create_all never alters existing tables): add the reserve
+    idempotency column + hot-path indexes if missing. Works on
+    SQLite and Postgres; safe to run on every boot."""
+    insp = inspect(engine)
+    if "reservations" in insp.get_table_names():
+        cols = {c["name"] for c in insp.get_columns("reservations")}
+        if "idempotency_key" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE reservations ADD COLUMN idempotency_key VARCHAR"))
+    stmts = [
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_reservations_idempotency "
+        "ON reservations (idempotency_key)",
+        "CREATE INDEX IF NOT EXISTS ix_reservations_status_expires "
+        "ON reservations (status, expires_at)",
+        "CREATE INDEX IF NOT EXISTS ix_reservations_store_product "
+        "ON reservations (store_id, product_id)",
+        "CREATE INDEX IF NOT EXISTS ix_outbox_published_created "
+        "ON outbox_events (published, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_outbox_aggregate_created "
+        "ON outbox_events (aggregate_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_orders_status_created "
+        "ON orders (status, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_catalog_product "
+        "ON catalog_read (product_id)",
+    ]
+    with engine.begin() as conn:
+        for stmt in stmts:
+            conn.execute(text(stmt))
 
 
 engine = make_engine()

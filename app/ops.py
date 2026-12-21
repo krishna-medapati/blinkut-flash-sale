@@ -57,10 +57,17 @@ def summary(engine, metrics):
                 or r["available"] + r["reserved"] > r["total"]],
         }
     n = metrics["requests"] or 1
+    samples = sorted(metrics.get("latency_samples", []))
+    def _pct(q):
+        if not samples:
+            return 0
+        return round(samples[min(len(samples) - 1, int(q * len(samples)))], 2)
     data["metrics"] = {
         "requests": metrics["requests"], "errors": metrics["errors"],
         "error_rate": round(metrics["errors"] / n, 4),
         "avg_latency_ms": round(metrics["latency_ms_total"] / n, 2),
+        "p50_latency_ms": _pct(0.50), "p95_latency_ms": _pct(0.95),
+        "p99_latency_ms": _pct(0.99),
         "by_status": {str(k): v for k, v in metrics["by_status"].items()}}
     data["waiting_room"] = waiting_room.snapshot()
     return data
