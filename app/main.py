@@ -290,22 +290,60 @@ def eval_setup(body: EvalSetupBody):
             "stock": body.stock, "users": created}
 
 
+@app.get("/api/ops/summary")
+def ops_summary():
+    from app.ops import summary
+    return summary(engine, metrics)
+
+
 @app.post("/api/ops/ask")
 def ops_ask(body: dict):
-    """AI-ops v1: rule-based answers over live metrics/state (no external
-    LLM needed, so it works on the free deployment). Question examples:
-    'how many orders confirmed?', 'error rate?', 'stock for store X?'"""
-    q = str(body.get("question", "")).lower()
-    from sqlalchemy import func
-    from app.db import orders as orders_t, reservations as res_t
-    with engine.connect() as conn:
-        confirmed = conn.execute(select(func.count()).select_from(orders_t)
-                                 .where(orders_t.c.status == "CONFIRMED")).scalar()
-        pending = conn.execute(select(func.count()).select_from(orders_t)
-                               .where(orders_t.c.status == "PENDING_PAYMENT")).scalar()
-        active_res = conn.execute(select(func.count()).select_from(res_t)
-                                  .where(res_t.c.status == "ACTIVE")).scalar()
-    answer = (f"orders confirmed={confirmed}, pending_payment={pending}, "
-              f"active_reservations={active_res}, "
-              f"requests={metrics['requests']}, errors={metrics['errors']}")
-    return {"question": body.get("question"), "answer": answer}
+    """AI ops assistant: rule-based over real DB/metrics (app/ops.py).
+    Try: 'sale summary', 'any oversell?', 'stock for store X',
+    'status of order <id>', 'error rate', 'dlq', 'waiting room'."""
+    from app.ops import ask
+    answer, data = ask(engine, metrics, str(body.get("question", "")))
+    return {"question": body.get("question"), "answer": answer, "data": data}
+
+
+@app.get("/dashboard")
+def dashboard():
+    """M7 dashboard: RED metrics, stock, orders, events, DLQ, queue.
+    Server-rendered, auto-refreshes; no JS build step to break."""
+    from fastapi.responses import HTMLResponse
+    from app.ops import summary
+    d = summary(engine, metrics)
+    m = d["metrics"]
+    inv_rows = "".join(
+        f"<tr><td>{r['store_id']}</td><td>{r['product_id']}</td>"
+        f"<td>{r['available']}</td><td>{r['reserved']}</td><td>{r['total']}</td></tr>"
+        for r in d["inventory"]) or "<tr><td colspan=5>no inventory seeded</td></tr>"
+    ev_rows = "".join(
+        f"<tr><td>{e['type']}</td><td>{e['aggregate']}</td>"
+        f"<td>{e['published']}</td><td>{e['age_s']}s</td></tr>"
+        for e in d["recent_events"]) or "<tr><td colspan=4>no events yet</td></tr>"
+    html = f"""<!doctype html><html><head><title>Blinkut Flash Sale — Ops</title>
+<meta http-equiv="refresh" content="5">
+<style>body{{font-family:system-ui;margin:2rem;background:#0f1115;color:#e6e6e6}}
+.card{{display:inline-block;background:#1a1e27;border-radius:12px;padding:1rem 1.4rem;margin:.4rem}}
+.big{{font-size:1.8rem;font-weight:700}} table{{border-collapse:collapse;margin:1rem 0}}
+td,th{{border:1px solid #333;padding:.35rem .8rem;text-align:left}}
+.ok{{color:#4ade80}} .bad{{color:#f87171}}</style></head><body>
+<h1>Blinkut Flash Sale — Ops Dashboard</h1>
+<div class="card"><div class="big">{m['requests']}</div>requests</div>
+<div class="card"><div class="big">{m['error_rate']:.2%}</div>error rate</div>
+<div class="card"><div class="big">{m['avg_latency_ms']}ms</div>avg latency</div>
+<div class="card"><div class="big">{d['orders']['CONFIRMED']}</div>orders confirmed</div>
+<div class="card"><div class="big">{d['reservations']['ACTIVE']}</div>active reservations</div>
+<div class="card"><div class="big">{d['outbox_pending']}</div>outbox pending</div>
+<div class="card"><div class="big">{d['outbox_dead']}</div>DLQ events</div>
+<p>Oversell violations: <b class="{'bad' if d['oversell_violations'] else 'ok'}">
+{len(d['oversell_violations'])}</b> · Waiting room: {d['waiting_room']}
+· By status: {m['by_status']}</p>
+<h2>Inventory (source of truth)</h2>
+<table><tr><th>store</th><th>product</th><th>available</th><th>reserved</th><th>total</th></tr>{inv_rows}</table>
+<h2>Recent events (outbox)</h2>
+<table><tr><th>type</th><th>aggregate</th><th>published</th><th>age</th></tr>{ev_rows}</table>
+<p>Ask the ops assistant: POST /api/ops/ask {{"question": "any oversell?"}}</p>
+</body></html>"""
+    return HTMLResponse(html)
