@@ -290,6 +290,41 @@ def eval_setup(body: EvalSetupBody):
             "stock": body.stock, "users": created}
 
 
+@app.post("/api/stores")
+def register_store(body: dict):
+    """Register a store location (bonus: nearest-store fulfilment)."""
+    from app.db import store_locations
+    store_id, lat, lng = body.get("store_id"), body.get("lat"), body.get("lng")
+    if not store_id or lat is None or lng is None:
+        raise HTTPException(400, "store_id, lat, lng required")
+    with engine.begin() as conn:
+        existing = conn.execute(select(store_locations).where(
+            store_locations.c.store_id == store_id)).first()
+        values = dict(name=body.get("name"), lat=float(lat), lng=float(lng))
+        if existing:
+            conn.execute(update(store_locations).where(
+                store_locations.c.store_id == store_id).values(**values))
+        else:
+            conn.execute(insert(store_locations).values(
+                store_id=store_id, **values))
+    return {"store_id": store_id, **values}
+
+
+@app.get("/api/products/{product_id}/nearest")
+def nearest(product_id: str, lat: float, lng: float, qty: int = 1):
+    """Bonus: nearest stores that can fulfil qty of this product."""
+    from app.bonus import nearest_stores
+    return {"product_id": product_id,
+            "stores": nearest_stores(engine, product_id, lat, lng, qty)}
+
+
+@app.get("/api/ops/restock-suggestions")
+def restock(window_minutes: int = 60):
+    """Bonus: reorder suggestions from recent sales velocity."""
+    from app.bonus import restock_suggestions
+    return {"suggestions": restock_suggestions(engine, window_minutes)}
+
+
 @app.get("/api/ops/dlq")
 def ops_dlq():
     from app.events import list_dlq
